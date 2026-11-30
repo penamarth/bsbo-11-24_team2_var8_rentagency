@@ -1,245 +1,112 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
-using System.Linq;
 using System.Text;
-using System.Threading;
 using System.Web.Script.Serialization;
 
-namespace JilliBilliApp
+namespace JiliByliApp
 {
     internal static class Program
     {
-        private static string Ask(string text)
+        private static string Read(string prompt)
         {
-            Console.Write(text + ": ");
-            string value = Console.ReadLine();
-            if (value == null) throw new EndOfStreamException();
-            return value.Trim();
+            Console.Write(prompt+": ");var s=Console.ReadLine();if(s==null)throw new OperationCanceledException();return s.Trim();
         }
-
-        private static void Show(string response)
+        private static int Id(string prompt)
         {
-            Response item = new JavaScriptSerializer().Deserialize<Response>(response);
-            Console.WriteLine();
-            Console.WriteLine(item.Success ? item.Message : "Ошибка: " + item.Message);
-            if (item.Success)
+            for(;;){int n;if(Int32.TryParse(Read(prompt),out n))return n;Console.WriteLine("Введите целый ID.");}
+        }
+        private static string Money(string prompt, bool optional)
+        {
+            for(;;){var s=Read(prompt).Replace(',','.');decimal n;
+                if(optional&&s=="")return Decimal.MaxValue.ToString(CultureInfo.InvariantCulture);
+                if(Decimal.TryParse(s,NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out n)&&n>=0)return n.ToString(CultureInfo.InvariantCulture);
+                Console.WriteLine("Введите неотрицательную сумму, например 45000.");}
+        }
+        private static void Show(string json)
+        {
+            // Форматирование JSON сохраняет экранирование и строки без изменений.
+            var b=new StringBuilder();int depth=0;bool quoted=false,escape=false;
+            foreach(char c in json)
             {
-                System.Collections.ICollection list = item.Data as System.Collections.ICollection;
-                if (list != null && list.Count == 0)
-                    Console.WriteLine("Ничего не найдено.");
+                if(quoted){b.Append(c);if(escape)escape=false;else if(c=='\\')escape=true;else if(c=='"')quoted=false;continue;}
+                if(c=='"'){quoted=true;b.Append(c);}
+                else if(c=='{'||c=='['){b.Append(c);depth++;b.AppendLine();b.Append(' ',depth*2);}
+                else if(c=='}'||c==']'){depth--;b.AppendLine();b.Append(' ',depth*2);b.Append(c);}
+                else if(c==','){b.Append(c);b.AppendLine();b.Append(' ',depth*2);}
+                else if(c==':')b.Append(": ");else b.Append(c);
             }
-            Console.WriteLine("Ответ JilliBilli (JSON):");
-            Console.WriteLine(FormatJson(response));
-            Console.WriteLine("Задействованные классы: " + string.Join(" → ", item.Classes));
-            Console.WriteLine();
+            Console.WriteLine(b.ToString());
         }
-
-
-        private static string FormatJson(string json)
+        private static int Choice(string prompt, params int[] allowed)
         {
-            StringBuilder result = new StringBuilder();
-            int depth = 0;
-            bool inString = false;
-            bool escaped = false;
-            foreach (char character in json)
-            {
-                if (inString)
-                {
-                    result.Append(character);
-                    if (escaped) escaped = false;
-                    else if (character == '\\') escaped = true;
-                    else if (character == '"') inString = false;
-                    continue;
-                }
-                switch (character)
-                {
-                    case '"':
-                        inString = true;
-                        result.Append(character);
-                        break;
-                    case '{':
-                    case '[':
-                        result.Append(character);
-                        depth++;
-                        result.AppendLine().Append(' ', depth * 2);
-                        break;
-                    case '}':
-                    case ']':
-                        depth--;
-                        result.AppendLine().Append(' ', depth * 2).Append(character);
-                        break;
-                    case ',':
-                        result.Append(character).AppendLine().Append(' ', depth * 2);
-                        break;
-                    case ':':
-                        result.Append(": ");
-                        break;
-                    default:
-                        if (!char.IsWhiteSpace(character)) result.Append(character);
-                        break;
-                }
-            }
-            return result.ToString();
+            for(;;){int id=Id(prompt);if(Array.IndexOf(allowed,id)>=0)return id;Console.WriteLine("Выберите один из указанных ID.");}
         }
-
-
-        private sealed class MenuItem
+        private static string Date(string prompt)
         {
-            public string Title;
-            public Action Run;
-            public MenuItem(string title, Action run) { Title = title; Run = run; }
+            for(;;){var value=Read(prompt);DateTime date;
+                if(DateTime.TryParseExact(value,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.None,out date))return value;
+                Console.WriteLine("Введите дату в формате ГГГГ-ММ-ДД, например 2026-12-01.");}
         }
-
-        private static void Choose(string title, params MenuItem[] items)
+        private static void Menu(string json)
         {
-            while (true)
-            {
-                Console.WriteLine("\n" + title);
-                for (int i = 0; i < items.Length; i++)
-                    Console.WriteLine((i + 1) + " — " + items[i].Title);
-                Console.WriteLine("0 — Назад");
-                string answer = Ask("Выбор");
-                if (answer == "0") return;
-                int number;
-                if (!int.TryParse(answer, out number) || number < 1 || number > items.Length)
-                {
-                    Console.WriteLine("Выберите номер из списка.");
-                    continue;
-                }
-                items[number - 1].Run();
-            }
+            var rows=new JavaScriptSerializer().DeserializeObject(json) as object[];
+            if(rows==null){Show(json);return;}
+            foreach(var row in rows){var item=(Dictionary<string,object>)row;Console.WriteLine("  "+item["Id"]+" — "+item["Name"]);}
         }
-
-        private static void Menu(JilliBilli system, User user)
+        private static bool HasAction(string json,int id)
         {
-            Action<string, string[]> send = (action, values) => Show(system.Execute(user.Id, action, values));
-            Action documents = () => send("documents", new[] { "Заявка", "Просмотр" });
-            Action offer = () => send("offer", new[] { Ask("Адрес"), Ask("Комнат"),
-                Ask("Плата в месяц, руб."), Ask("Название файла фотографии"), Ask("Название файла документа") });
-            Action search = () => {
-                string response = system.Execute(user.Id, "catalog", Ask("Максимальная цена, Enter — любая"));
-                Show(response);
-                Response result = new JavaScriptSerializer().Deserialize<Response>(response);
-                System.Collections.ICollection found = result.Data as System.Collections.ICollection;
-                if (!result.Success || found == null || found.Count == 0) return;
-                Choose("Действия с выбранным жильём",
-                    new MenuItem("Подать заявку на аренду", () => send("apply",
-                        new[] { Ask("ID жилья"), Ask("Начало ГГГГ-ММ-ДД"), Ask("Окончание ГГГГ-ММ-ДД") })),
-                    new MenuItem("Записаться на просмотр (по желанию)", () => send("view",
-                        new[] { Ask("ID жилья"), Ask("Время ГГГГ-ММ-ДД ЧЧ:ММ") })));
-            };
-            Action partyContracts = () => {
-                send("documents", new[] { "Договор", "Расторжение" });
-                Choose("Моя аренда",
-                    new MenuItem("Подтвердить условия договора", () => send("confirm", new[] { Ask("ID договора") })),
-                    new MenuItem("Отклонить условия договора", () => send("decline", new[] { Ask("ID договора") })),
-                    new MenuItem("Запросить расторжение", () => send("termination",
-                        new[] { Ask("ID договора"), Ask("Дата ГГГГ-ММ-ДД"), Ask("Причина") })));
-            };
-            Action applications = () => {
-                send("documents", new[] { "Заявка" });
-                Choose("Входящие заявки",
-                    new MenuItem("Принять решение по заявке", () => send("review",
-                        new[] { Ask("ID заявки"), Ask("1 — одобрить; 2 — отклонить") })));
-            };
-            Action inspection = () => {
-                send("properties", new string[0]);
-                Choose("Проверка жилья",
-                    new MenuItem("Опубликовать", () => send("publish", new[] { Ask("ID жилья") })),
-                    new MenuItem("Вернуть на доработку", () => send("return", new[] { Ask("ID жилья"), Ask("Причина") })));
-            };
-            Action agentContracts = () => {
-                send("documents", new[] { "Заявка", "Договор" });
-                string applicationId = Ask("ID заявки (Enter — только список действий)");
-                if (applicationId != "")
-                    send("getApplication", new[] { applicationId });
-                Choose("Оформление аренды",
-                    new MenuItem("Создать проект по одобренной заявке", () => send("draft", new[] { Ask("ID заявки") })),
-                    new MenuItem("Работать с проектом договора", () => Choose("Проект договора",
-                        new MenuItem("Открыть на подтверждение", () => send("open", new[] { Ask("ID договора") })),
-                        new MenuItem("Завершить оформление", () => send("finalize", new[] { Ask("ID договора") })),
-                        new MenuItem("Изменить условия", () => send("revise",
-                            new[] { Ask("ID договора"), Ask("Новая месячная плата"), Ask("Комиссия, процентов") })),
-                        new MenuItem("Аннулировать проект", () => send("cancel", new[] { Ask("ID договора") })))));
-            };
-            string title = "Пользователь: " + user.Name + ". Для смены пользователя выберите 0.";
-            if (user.Role == Role.Tenant)
-                Choose(title,
-                    new MenuItem("Найти жильё", search),
-                    new MenuItem("Мои заявки и просмотры", documents),
-                    new MenuItem("Моя аренда", partyContracts));
-            else if (user.Role == Role.Owner)
-                Choose(title,
-                    new MenuItem("Моё жильё", () => {
-                        send("properties", new string[0]);
-                        Choose("Моё жильё", new MenuItem("Разместить жильё", offer));
-                    }),
-                    new MenuItem("Входящие заявки", applications),
-                    new MenuItem("Моя аренда", partyContracts));
-            else
-                Choose(title,
-                    new MenuItem("Проверить жильё", inspection),
-                    new MenuItem("Оформить аренду", agentContracts),
-                    new MenuItem("Рассмотреть расторжение", () => {
-                        send("documents", new[] { "Расторжение" });
-                        Choose("Запросы на расторжение",
-                            new MenuItem("Принять решение", () => send("resolve",
-                                new[] { Ask("ID запроса"), Ask("1 — одобрить; 2 — отклонить") })));
-                    }));
+            var rows=(object[])new JavaScriptSerializer().DeserializeObject(json);
+            foreach(var row in rows)if(Convert.ToInt32(((Dictionary<string,object>)row)["Id"])==id)return true;
+            return false;
         }
-
-        private static string FindDataDirectory()
+        private static Dictionary<string,string> Inputs(int action)
         {
-            DirectoryInfo directory = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
-            while (directory != null)
-            {
-                if (File.Exists(Path.Combine(directory.FullName, "JilliBilli.csproj")))
-                    return directory.FullName;
-                directory = directory.Parent;
-            }
-            return AppDomain.CurrentDomain.BaseDirectory;
+            var a=new Dictionary<string,string>();
+            if(action==101||action==121||action==220)a["id"]=Id("ID объекта жилья").ToString();
+            if(action==201||action==210||action==230||action==231||action==240||action==310||action==311||action==312)a["id"]=Id("ID сделки").ToString();
+            if(action==321)a["id"]=Id("ID документа из списка СЭД").ToString();
+            if(action==110){a["address"]=Read("Адрес");a["price"]=Money("Месячная цена",false);a["document"]=Read("Имя файла документа (демо, например ownership.pdf)");a["photo"]=Read("Имя файла фото (Enter — без фото)");}
+            if(action==220){a["agent"]=Id("ID агента (31 — Анна)").ToString();a["rent"]=Money("Предлагаемая месячная арендная плата",false);}
+            if(action==240)a["reason"]=Read("Причина расторжения");
+            if(action==310){a["start"]=Date("Начало аренды: ГГГГ-ММ-ДД");a["end"]=Date("Конец аренды: ГГГГ-ММ-ДД");a["deposit"]=Money("Залог",false);}
+            if(action==231){a["bank"]=Choice("ID банка: 1 — Сбер, 2 — ВТБ",1,2).ToString();a["success"]=Choice("Ответ банка (ДЕМО): 1 — успех, 0 — отказ",0,1).ToString();}
+            if(action==312){a["refund"]=Money("Согласованный возврат залога (0 — без возврата)",false);
+                if(Decimal.Parse(a["refund"],CultureInfo.InvariantCulture)>0)a["success"]=Choice("Ответ банка на возврат (ДЕМО): 1 — успех, 0 — отказ",0,1).ToString();}
+            return a;
         }
-
-        public static int Main(string[] args)
+        public static int Main()
         {
-            Console.InputEncoding = Encoding.UTF8;
-            Console.OutputEncoding = Encoding.UTF8;
-            Thread.CurrentThread.CurrentCulture = CultureInfo.GetCultureInfo("ru-RU");
-            string directory = args.Length > 0 ? Path.GetFullPath(args[0]) : FindDataDirectory();
+            Console.InputEncoding=Encoding.UTF8;Console.OutputEncoding=Encoding.UTF8;
+            Console.Title="ЖилиБыли — жилищное агентство";
+            Console.WriteLine("========================================================");
+            Console.WriteLine(" ЖИЛИБЫЛИ | Консольная демонстрация четырёх прецедентов");
+            Console.WriteLine("========================================================");
+            Console.WriteLine("Данные хранятся в памяти до закрытия программы.");
+            Console.WriteLine("СЭД и банки — имитации. Реальные платежи не выполняются.");
+            Console.WriteLine("Строки > Класс.Метод появляются непосредственно при вызове.");
+            Console.WriteLine("Для примера уже есть доступное жильё ID 1 за 45000.");
+            var app=new JiliByli();
             try
             {
-                Directory.CreateDirectory(directory);
-                using (FileStream appLock = new FileStream(Path.Combine(directory, "jillibilli.lock"),
-                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                for(;;)
                 {
-                    JilliBilli system = new JilliBilli(Path.Combine(directory, "data.json"));
-                    Console.WriteLine("JilliBilli — учебная консоль. Документооборот выполняют демонстрационные адаптеры.");
-                    while (true)
+                    Console.WriteLine("\n--- ВЫБОР РОЛИ ---");Menu(app.GetRoles());int role=Id("ID роли (0 — выход)");if(role==0)return 0;
+                    int profile;
+                    try{Menu(app.GetProfiles(role));profile=Id("ID вашего профиля");Show(app.SelectProfile(role,profile));}
+                    catch(InvalidOperationException e){Console.WriteLine(e.Message);continue;}
+                    for(;;)
                     {
-                        Console.WriteLine("\nВыберите роль: 1 — арендодатель; 2 — арендатор; 3 — агент; 0 — выход");
-                        string selected = Ask("Роль");
-                        if (selected == "0") return 0;
-                        int role;
-                        if (!int.TryParse(selected, out role) || role < 1 || role > 3) continue;
-                        Role selectedRole = role == 1 ? Role.Owner : role == 2 ? Role.Tenant : Role.Agent;
-                        foreach (User user in JilliBilli.Users.Where(x => x.Role == selectedRole))
-                            Console.WriteLine(user.Id + " — " + user.Name);
-                        int id;
-                        if (!int.TryParse(Ask("ID пользователя"), out id)) continue;
-                        User current = JilliBilli.Users.FirstOrDefault(x => x.Id == id && x.Role == selectedRole);
-                        if (current != null) Menu(system, current);
-                        else Console.WriteLine("У выбранной роли нет пользователя с таким ID.");
+                        Console.WriteLine("\n--- ДЕЙСТВИЯ | профиль ID "+profile+" ---");string actions=app.GetActions(profile);Menu(actions);
+                        int action=Id("ID действия (0 — сменить профиль, -1 — выход)");
+                        if(action==-1)return 0;if(action==0)break;
+                        if(!HasAction(actions,action)){Show(app.Execute(profile,action,"{}"));continue;}
+                        var data=Inputs(action);
+                        Console.WriteLine("\n--- ВЫПОЛНЕНИЕ ---");Show(app.Execute(profile,action,new JavaScriptSerializer().Serialize(data)));
                     }
                 }
             }
-            catch (EndOfStreamException) { return 0; }
-            catch (Exception error)
-            {
-                Console.WriteLine("Не удалось продолжить: " + error.Message);
-                Console.WriteLine("Проверьте файл data.json и убедитесь, что другая копия программы закрыта.");
-                return 1;
-            }
+            catch(OperationCanceledException){return 0;}
         }
     }
 }
