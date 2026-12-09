@@ -61,10 +61,10 @@ namespace JiliByliApp
         public int Revision=1;public bool OwnerConfirmed;public bool TenantConfirmed;
     }
     // Документ-результат: банковские переводы выполняет внешняя система.
-    public class Payment:Document
+    public class PaymentDocument:Document
     {
         public int Id;public int DealId;public string ExternalPaymentId;public int BankType;
-        public decimal Amount;public decimal Refunded;public string Status="Не проведена";
+        public decimal Amount;public string Status="Не проведена";
         public List<Dictionary<string,object>> Results=new List<Dictionary<string,object>>();
         public void SetResult(string paymentId,decimal amount,string status)
         {
@@ -75,15 +75,12 @@ namespace JiliByliApp
             Results.Add(new Dictionary<string,object>{{"PaymentId",paymentId},{"Amount",amount},{"Status",status}});
             ExternalPaymentId=paymentId;Amount=amount;Status=status;
         }
-        public void RecordRefund(decimal amount)
-        {
-            Trace.Call(this);Json.Require(Status=="Успех"&&amount>=0&&Refunded+amount<=Amount,"Некорректная сумма возврата.");Refunded+=amount;
-        }
     }
+
     public class Deal
     {
         public int Id;public int HousingId;public int OwnerId;public int TenantId;public int AgentId;
-        public decimal MonthlyRent;public string Status="Заявка";public string TerminationReason;public Contract Contract;public Payment Payment;
+        public decimal MonthlyRent;public string Status="Заявка";public string TerminationReason;public Contract Contract;public PaymentDocument Payment;
         public void ApproveApplication(){Trace.Call(this);Json.Require(Status=="Заявка","Одобрить можно только новую заявку.");Status="Одобрена";}
         public void CreateContractDraft(DateTime start,DateTime end,decimal deposit)
         {
@@ -102,7 +99,7 @@ namespace JiliByliApp
             Json.Require(amount==Contract.MonthlyRent+Contract.Deposit,"Сумма ответа банка не совпадает с условиями договора.");
             if(Payment!=null&&Payment.Status=="Успех")
             {Json.Require(Payment.ExternalPaymentId==paymentId&&Payment.Amount==amount&&status=="Успех","Оплата уже выполнена.");return;}
-            if(Payment==null)Payment=new Payment{Id=Id,DealId=Id};Payment.SetResult(paymentId,amount,status);
+            if(Payment==null)Payment=new PaymentDocument{Id=Id,DealId=Id};Payment.SetResult(paymentId,amount,status);
         }
         public void FinalizeContract()
         {
@@ -140,6 +137,7 @@ namespace JiliByliApp
         }
         private Dictionary<int,string> Actions(int profileId)
         {
+            Trace.Call(this);
             int role=RoleCode(profileId);
             var a=new Dictionary<int,string>{{100,role==3?"Все объекты жилья":role==1?"Моё жильё":"Доступное жильё"},
                 {101,"Открыть объект жилья по ID"},{200,"Мои сделки"},{201,"Открыть сделку по ID"}};
@@ -147,11 +145,31 @@ namespace JiliByliApp
             if(role==2){a.Add(220,"Подать заявку на аренду");a.Add(231,"Оплатить договор (демо)");}
             if(role!=3){a.Add(230,"Подтвердить условия договора");a.Add(240,"Запросить расторжение");}
             if(role==3){a.Add(121,"Опубликовать жильё после проверки");a.Add(310,"Создать проект договора");a.Add(311,"Завершить оформление договора");
-                a.Add(312,"Завершить расторжение и вернуть залог");a.Add(320,"Все документы платформы");a.Add(321,"Открыть документ по ID");}
+                a.Add(312,"Завершить расторжение");a.Add(320,"Все документы платформы");a.Add(321,"Открыть документ по ID");}
             return a;
         }
         public string GetActions(int profileId){Trace.Call(this);return Json.Encode(Actions(profileId).Select(x=>new{Id=x.Key,Name=x.Value}));}
         public bool CheckAccess(int profileId,int actionId){Trace.Call(this);Json.Require(Actions(profileId).ContainsKey(actionId),"Действие недоступно вашей роли или неизвестно.");return true;}
+    }
+    // Цепочка обязанностей: каждый обработчик проверяет свою часть и передаёт дальше.
+    public abstract class HousingCheckHandler
+    {
+        private HousingCheckHandler next;
+        public HousingCheckHandler SetNext(HousingCheckHandler handler){Trace.Call(this);next=handler;return handler;}
+        public void Handle(Housing housing){Trace.Call(this);Check(housing);if(next!=null)next.Handle(housing);}
+        protected abstract void Check(Housing housing);
+    }
+    public class HousingDataCheckHandler:HousingCheckHandler
+    {
+        protected override void Check(Housing h){Trace.Call(this);Json.Require(!String.IsNullOrWhiteSpace(h.Address)&&h.MonthlyPrice>0,"Некорректные данные жилья.");}
+    }
+    public class HousingDocumentsCheckHandler:HousingCheckHandler
+    {
+        protected override void Check(Housing h){Trace.Call(this);Json.Require(h.Documents.Count>0&&h.Documents.All(d=>!String.IsNullOrWhiteSpace(d.FileName)),"Не приложены документы жилья.");}
+    }
+    public class HousingPhotosCheckHandler:HousingCheckHandler
+    {
+        protected override void Check(Housing h){Trace.Call(this);Json.Require(h.Photos.Count>0&&h.Photos.All(p=>!String.IsNullOrWhiteSpace(p.FileName)),"Не приложены фотографии жилья.");}
     }
     public class HousingRepository
     {
@@ -182,7 +200,7 @@ namespace JiliByliApp
             var h=new Housing{Id=items.Count+1,OwnerId=ownerId,Address=address,MonthlyPrice=price};h.Documents.Add(new PropertyDocument{FileName=document,Kind="Право на размещение"});
             string photo=a.ContainsKey("photo")?Json.Text(a,"photo"):"";if(!String.IsNullOrWhiteSpace(photo))h.Photos.Add(new Photo{FileName=photo});items.Add(h);return Json.Encode(h);
         }
-        public string Review(int agentId,int housingId){Trace.Call(this);users.RequireRole(agentId,3);var h=Find(housingId);h.Publish();return Json.Encode(h);}
+        public string Review(int agentId,int housingId,HousingCheckHandler checks){Trace.Call(this);users.RequireRole(agentId,3);var h=Find(housingId);checks.Handle(h);h.Publish();return Json.Encode(h);}
         public void UpdateAvailability(int housingId,string status){Trace.Call(this);Find(housingId).ChangeAvailability(status);}
         // Вспомогательные операции остаются внутри платформы и не являются командами интерфейса.
         internal string GetApplicationData(int housingId)
@@ -209,6 +227,7 @@ namespace JiliByliApp
         }
         private Deal AgentDeal(int agentId,int dealId)
         {
+            Trace.Call(this);
             users.RequireRole(agentId,3);var d=Find(agentId,dealId);Json.Require(d.AgentId==agentId,"Вы не закреплены за этой сделкой.");return d;
         }
         public string GetList(int profileId)
@@ -261,17 +280,11 @@ namespace JiliByliApp
             Trace.Call(this);var a=Json.Read(request);int id=Json.Id(a,"profileId");var d=Find(id,Json.Id(a,"id"));
             Json.Require(d.OwnerId==id||d.TenantId==id,"Запрос подаёт сторона договора.");d.RequestTermination(Json.Text(a,"reason"));return Json.Encode(d);
         }
-        internal string GetRefundData(int agentId,int dealId,decimal amount)
+        public string CompleteTermination(int agentId,int dealId)
         {
-            Trace.Call(this);var d=AgentDeal(agentId,dealId);Json.Require(d.Status=="Расторжение запрошено","Нет запроса на расторжение.");
-            Json.Require(amount>=0&&amount<=d.Contract.Deposit-d.Payment.Refunded,"Возврат должен быть в пределах оставшегося залога.");
-            return Json.Encode(new{PaymentId=d.Payment.ExternalPaymentId,BankType=d.Payment.BankType,Amount=amount,DealId=d.Id});
-        }
-        public string CompleteTermination(int agentId,int dealId,string refundResult)
-        {
-            Trace.Call(this);var a=Json.Read(refundResult);decimal amount=Json.Money(a,"Amount");GetRefundData(agentId,dealId,amount);var d=AgentDeal(agentId,dealId);
-            Json.Require(Json.Text(a,"PaymentId")==d.Payment.ExternalPaymentId,"Возврат относится к другому платежу.");if(!Json.Flag(a,"Success"))return Json.Encode(d);
-            d.Payment.RecordRefund(amount);d.Terminate();housing.UpdateAvailability(d.HousingId,"Доступно");return Json.Encode(d);
+            Trace.Call(this);var d=AgentDeal(agentId,dealId);
+            Json.Require(d.Status=="Расторжение запрошено","Нет запроса на расторжение.");
+            d.Terminate();housing.UpdateAvailability(d.HousingId,"Доступно");return Json.Encode(d);
         }
         internal string GetDocumentData(int dealId,string kind)
         {
@@ -284,35 +297,25 @@ namespace JiliByliApp
             var a=Json.Read(registration);doc.SedDocumentId=Json.Id(a,"DocumentId");doc.Number=Json.Text(a,"Number");
         }
     }
+    // Учебная имитация: банк автоматически подтверждает оплату.
     public abstract class PaymentAdapter
     {
-        // Настройка демонстрации не входит в публичные параметры банковских операций.
-        internal bool DemoSuccess=true;
         public abstract string Pay(string paymentData);
-        public abstract string Refund(string paymentId,decimal amount);
-        protected string PayDemo(string data,int bankType,Dictionary<string,decimal> completed)
+        protected string PayDemo(string data,int bankType)
         {
-            var a=Json.Read(data);decimal amount=Json.Money(a,"Amount");Json.Require(amount>0,"Сумма платежа должна быть положительной.");
-            string id=(bankType==1?"SBER-":"VTB-")+Guid.NewGuid().ToString("N");if(DemoSuccess)completed.Add(id,amount);
-            return Json.Encode(new{Success=DemoSuccess,PaymentId=id,DealId=Json.Id(a,"DealId"),Amount=amount,BankType=bankType,Status=DemoSuccess?"Успех":"Отказ"});
-        }
-        protected string RefundDemo(string paymentId,decimal amount,Dictionary<string,decimal> completed)
-        {
-            Json.Require(completed.ContainsKey(paymentId),"Банк не знает успешного исходного платежа.");Json.Require(amount>0&&amount<=completed[paymentId],"Некорректная сумма возврата.");
-            if(DemoSuccess)completed[paymentId]-=amount;return Json.Encode(new{Success=DemoSuccess,PaymentId=paymentId,Amount=amount,Status=DemoSuccess?"Успех":"Отказ"});
+            Trace.Call(this);var a=Json.Read(data);decimal amount=Json.Money(a,"Amount");
+            Json.Require(amount>0,"Сумма платежа должна быть положительной.");
+            return Json.Encode(new{Success=true,PaymentId=(bankType==1?"SBER-":"VTB-")+Guid.NewGuid().ToString("N"),
+                DealId=Json.Id(a,"DealId"),Amount=amount,BankType=bankType,Status="Успех"});
         }
     }
     public class SberPaymentAdapter:PaymentAdapter
     {
-        private readonly Dictionary<string,decimal> completed=new Dictionary<string,decimal>();
-        public override string Pay(string paymentData){Trace.Call(this);return PayDemo(paymentData,1,completed);}
-        public override string Refund(string paymentId,decimal amount){Trace.Call(this);return RefundDemo(paymentId,amount,completed);}
+        public override string Pay(string paymentData){Trace.Call(this);return PayDemo(paymentData,1);}
     }
     public class VTBPaymentAdapter:PaymentAdapter
     {
-        private readonly Dictionary<string,decimal> completed=new Dictionary<string,decimal>();
-        public override string Pay(string paymentData){Trace.Call(this);return PayDemo(paymentData,2,completed);}
-        public override string Refund(string paymentId,decimal amount){Trace.Call(this);return RefundDemo(paymentId,amount,completed);}
+        public override string Pay(string paymentData){Trace.Call(this);return PayDemo(paymentData,2);}
     }
     public class PaymentAdapterFactory
     {
@@ -347,9 +350,11 @@ namespace JiliByliApp
     public class JiliByli
     {
         private readonly UserRepository users=new UserRepository();private readonly HousingRepository housing;private readonly DealRepository deals;
+        private readonly HousingCheckHandler checks=new HousingDataCheckHandler();
         private readonly PaymentAdapterFactory payments=new PaymentAdapterFactory();private readonly ElectronicDocumentSystem sed;private int selectedProfile;
         public JiliByli()
         {
+            Trace.Call(this,".ctor");checks.SetNext(new HousingDocumentsCheckHandler()).SetNext(new HousingPhotosCheckHandler());
             housing=new HousingRepository(users);deals=new DealRepository(housing,users);sed=new ElectronicDocumentSystem(users);
             housing.SaveRegistration(1,sed.Register(housing.GetDocumentData(1)));
         }
@@ -360,8 +365,8 @@ namespace JiliByliApp
             Trace.Call(this);selectedProfile=0;string result=users.SelectProfile(roleId,profileId);selectedProfile=profileId;return result;
         }
         public string GetActions(int profileId){Trace.Call(this);CheckSession(profileId);return users.GetActions(profileId);}
-        private void CheckSession(int id){Json.Require(id!=0&&id==selectedProfile,"Сначала выберите профиль.");}
-        private void RegisterDealDocument(int id,string kind){deals.SaveRegistration(id,kind,sed.Register(deals.GetDocumentData(id,kind)));}
+        private void CheckSession(int id){Trace.Call(this);Json.Require(id!=0&&id==selectedProfile,"Сначала выберите профиль.");}
+        private void RegisterDealDocument(int id,string kind){Trace.Call(this);deals.SaveRegistration(id,kind,sed.Register(deals.GetDocumentData(id,kind)));}
         public string Execute(int profileId,int actionId,string data)
         {
             Trace.Call(this);
@@ -378,14 +383,14 @@ namespace JiliByliApp
                         var created=Json.Read(housing.Place(request));int housingId=Json.Id(created,"Id");
                         housing.SaveRegistration(housingId,sed.Register(housing.GetDocumentData(housingId)));
                         result=housing.GetDetails(profileId,housingId);message="Жильё сохранено и ожидает проверки агента.";break;
-                    case 121:result=housing.Review(profileId,id);break;
+                    case 121:result=housing.Review(profileId,id,checks);break;
                     case 200:result=deals.GetList(profileId);break;
                     case 201:result=deals.GetDetails(profileId,id);break;
                     case 210:result=deals.ApproveApplication(profileId,id);break;
                     case 220:result=deals.SubmitApplication(request);break;
                     case 230:deals.ConfirmTerms(profileId,id);RegisterDealDocument(id,"contract");result=deals.GetDetails(profileId,id);break;
                     case 231:
-                        string paymentData=deals.GetPaymentData(profileId,id);var adapter=payments.CreatePaymentAdapter(Json.Id(a,"bank"));adapter.DemoSuccess=Json.Text(a,"success")=="1";
+                        string paymentData=deals.GetPaymentData(profileId,id);var adapter=payments.CreatePaymentAdapter(Json.Id(a,"bank"));
                         string paymentResult=adapter.Pay(paymentData);success=Json.Flag(Json.Read(paymentResult),"Success");
                         deals.RecordPayment(id,paymentResult);RegisterDealDocument(id,"payment");result=deals.GetDetails(profileId,id);
                         message=success?"Оплата записана. Агент может завершить оформление.":"Банк отклонил оплату. Можно повторить попытку.";break;
@@ -393,13 +398,8 @@ namespace JiliByliApp
                     case 310:deals.CreateContractDraft(request);RegisterDealDocument(id,"contract");result=deals.GetDetails(profileId,id);break;
                     case 311:deals.FinalizeContract(profileId,id);RegisterDealDocument(id,"contract");result=deals.GetDetails(profileId,id);break;
                     case 312:
-                        decimal amount=Json.Money(a,"refund");var refundData=Json.Read(deals.GetRefundData(profileId,id,amount));string refundResult;
-                        if(amount==0)refundResult=Json.Encode(new{Success=true,PaymentId=Json.Text(refundData,"PaymentId"),Amount=0m});
-                        else{var refundAdapter=payments.CreatePaymentAdapter(Json.Id(refundData,"BankType"));refundAdapter.DemoSuccess=Json.Text(a,"success")=="1";
-                            refundResult=refundAdapter.Refund(Json.Text(refundData,"PaymentId"),amount);}
-                        success=Json.Flag(Json.Read(refundResult),"Success");result=deals.CompleteTermination(profileId,id,refundResult);
-                        if(success){RegisterDealDocument(id,"payment");RegisterDealDocument(id,"contract");result=deals.GetDetails(profileId,id);}
-                        message=success?"Сделка завершена, жильё снова доступно.":"Банк отклонил возврат. Сделка остаётся открытой.";break;
+                        deals.CompleteTermination(profileId,id);RegisterDealDocument(id,"contract");result=deals.GetDetails(profileId,id);
+                        message="Сделка завершена, жильё снова доступно. Обращение в банк не выполняется.";break;
                     case 320:result=sed.GetList(profileId);break;
                     case 321:result=sed.Get(id,profileId);break;
                     default:throw new InvalidOperationException("Неизвестный ID действия.");

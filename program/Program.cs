@@ -66,13 +66,11 @@ namespace JiliByliApp
             if(action==101||action==121||action==220)a["id"]=Id("ID объекта жилья").ToString();
             if(action==201||action==210||action==230||action==231||action==240||action==310||action==311||action==312)a["id"]=Id("ID сделки").ToString();
             if(action==321)a["id"]=Id("ID документа из списка СЭД").ToString();
-            if(action==110){a["address"]=Read("Адрес");a["price"]=Money("Месячная цена",false);a["document"]=Read("Имя файла документа (демо, например ownership.pdf)");a["photo"]=Read("Имя файла фото (Enter — без фото)");}
+            if(action==110){a["address"]=Read("Адрес");a["price"]=Money("Месячная цена",false);a["document"]=Read("Имя файла документа (демо, например ownership.pdf)");a["photo"]=Read("Имя файла фото (обязательно для публикации)");}
             if(action==220){a["agent"]=Id("ID агента (31 — Анна)").ToString();a["rent"]=Money("Предлагаемая месячная арендная плата",false);}
             if(action==240)a["reason"]=Read("Причина расторжения");
             if(action==310){a["start"]=Date("Начало аренды: ГГГГ-ММ-ДД");a["end"]=Date("Конец аренды: ГГГГ-ММ-ДД");a["deposit"]=Money("Залог",false);}
-            if(action==231){a["bank"]=Choice("ID банка: 1 — Сбер, 2 — ВТБ",1,2).ToString();a["success"]=Choice("Ответ банка (ДЕМО): 1 — успех, 0 — отказ",0,1).ToString();}
-            if(action==312){a["refund"]=Money("Согласованный возврат залога (0 — без возврата)",false);
-                if(Decimal.Parse(a["refund"],CultureInfo.InvariantCulture)>0)a["success"]=Choice("Ответ банка на возврат (ДЕМО): 1 — успех, 0 — отказ",0,1).ToString();}
+            if(action==231)a["bank"]=Choice("ID банка: 1 — Сбер, 2 — ВТБ (ответ автоматический)",1,2).ToString();
             return a;
         }
         public static int Main()
