@@ -18,10 +18,30 @@ namespace JiliByliApp
     {
         internal static string Encode(object value)
         {
-            string json=new JavaScriptSerializer().Serialize(value);
-            // Даты договора показываются как строки ГГГГ-ММ-ДД вместо формата /Date(...)/.
-            return System.Text.RegularExpressions.Regex.Replace(json,@"\\/Date\((-?\d+)\)\\/",match=>
-                new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc).AddMilliseconds(Double.Parse(match.Groups[1].Value,CultureInfo.InvariantCulture)).ToLocalTime().ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+            return new JavaScriptSerializer().Serialize(ToValue(value));
+        }
+        // Перечисления остаются типизированными в модели, интерфейс получает русские названия.
+        private static object ToValue(object value)
+        {
+            if(value==null)return null;
+            if(value is HousingStatus)return StateNames.Housing((HousingStatus)value);
+            if(value is DealStatus)return StateNames.Deal((DealStatus)value);
+            if(value is DateTime)return ((DateTime)value).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+            if(value is string||value is decimal||value.GetType().IsPrimitive)return value;
+            var dictionary=value as System.Collections.IDictionary;
+            if(dictionary!=null)
+            {
+                var result=new Dictionary<string,object>();
+                foreach(System.Collections.DictionaryEntry item in dictionary)result[Convert.ToString(item.Key,CultureInfo.InvariantCulture)]=ToValue(item.Value);
+                return result;
+            }
+            var sequence=value as System.Collections.IEnumerable;
+            if(sequence!=null){var result=new List<object>();foreach(var item in sequence)result.Add(ToValue(item));return result;}
+            var fields=new Dictionary<string,object>();
+            foreach(var field in value.GetType().GetFields(System.Reflection.BindingFlags.Public|System.Reflection.BindingFlags.Instance))fields[field.Name]=ToValue(field.GetValue(value));
+            foreach(var property in value.GetType().GetProperties(System.Reflection.BindingFlags.Public|System.Reflection.BindingFlags.Instance))
+                if(property.CanRead&&property.GetIndexParameters().Length==0)fields[property.Name]=ToValue(property.GetValue(value,null));
+            return fields;
         }
         internal static Dictionary<string,object> Read(string value)
         {
@@ -33,10 +53,110 @@ namespace JiliByliApp
             Require(d.ContainsKey(key)&&d[key]!=null,"Не указано поле: "+key);return Convert.ToString(d[key],CultureInfo.InvariantCulture);
         }
         internal static int Id(Dictionary<string,object> d,string key){return Int32.Parse(Text(d,key),CultureInfo.InvariantCulture);}
-        internal static decimal Money(Dictionary<string,object> d,string key){return Decimal.Parse(Text(d,key),CultureInfo.InvariantCulture);}
+        internal static decimal Money(Dictionary<string,object> d,string key)
+        {
+            decimal amount=Decimal.Parse(Text(d,key),CultureInfo.InvariantCulture);
+            Require(Decimal.Round(amount,2)==amount,"Сумма должна задаваться с точностью до копеек: "+key);return amount;
+        }
         internal static bool Flag(Dictionary<string,object> d,string key){return Convert.ToBoolean(d[key],CultureInfo.InvariantCulture);}
         internal static DateTime Date(Dictionary<string,object> d,string key){return DateTime.ParseExact(Text(d,key),"yyyy-MM-dd",CultureInfo.InvariantCulture);}
         internal static void Require(bool condition,string message){if(!condition)throw new InvalidOperationException(message);}
+    }
+    public enum HousingStatus { UnderReview, Available, InProgress, Rented }
+    public enum DealStatus { Application, Approved, AwaitingConfirmations, Active, TerminationRequested, Completed }
+    internal static class StateNames
+    {
+        internal static string Housing(HousingStatus status)
+        {
+            switch(status)
+            {
+                case HousingStatus.UnderReview:return "На проверке";
+                case HousingStatus.Available:return "Доступно";
+                case HousingStatus.InProgress:return "Оформляется";
+                case HousingStatus.Rented:return "Сдано";
+                default:throw new InvalidOperationException("Неизвестное состояние жилья.");
+            }
+        }
+        internal static string Deal(DealStatus status)
+        {
+            switch(status)
+            {
+                case DealStatus.Application:return "Заявка";
+                case DealStatus.Approved:return "Одобрена";
+                case DealStatus.AwaitingConfirmations:return "Ожидает подтверждений";
+                case DealStatus.Active:return "Действует";
+                case DealStatus.TerminationRequested:return "Расторжение запрошено";
+                case DealStatus.Completed:return "Завершена";
+                default:throw new InvalidOperationException("Неизвестное состояние сделки.");
+            }
+        }
+    }
+    public class StatusChangedEvent
+    {
+        public string EntityType;
+        public int EntityId;
+        public string PreviousStatus;
+        public string NewStatus;
+        public int OwnerId;
+        public int? TenantId;
+        public int? AgentId;
+    }
+    public interface IStatusObserver
+    {
+        void OnStatusChanged(StatusChangedEvent e);
+    }
+    // Учебная внешняя система. Отправку видно в консоли; сетевых запросов нет.
+    public class NotificationService
+    {
+        public void Send(int profileId,string message)
+        {
+            Trace.Call(this);
+            Json.Require(profileId>0&&!String.IsNullOrWhiteSpace(message),"Некорректное уведомление.");
+            Console.WriteLine("  УВЕДОМЛЕНИЕ → профиль ID "+profileId+": "+message);
+        }
+    }
+    public class NotificationObserver:IStatusObserver
+    {
+        private readonly NotificationService service;
+        public NotificationObserver(NotificationService service)
+        {
+            Json.Require(service!=null,"Не указан сервис уведомлений.");this.service=service;
+        }
+        public void OnStatusChanged(StatusChangedEvent e)
+        {
+            Trace.Call(this);Json.Require(e!=null,"Не указаны данные события.");
+            string message=BuildMessage(e);
+            foreach(int recipient in GetRecipients(e))service.Send(recipient,message);
+        }
+        private string BuildMessage(StatusChangedEvent e)
+        {
+            Trace.Call(this);
+            if(String.IsNullOrEmpty(e.PreviousStatus))return e.EntityType+" #"+e.EntityId+": создано, состояние «"+e.NewStatus+"».";
+            return e.EntityType+" #"+e.EntityId+": «"+e.PreviousStatus+"» → «"+e.NewStatus+"».";
+        }
+        private List<int> GetRecipients(StatusChangedEvent e)
+        {
+            Trace.Call(this);var ids=new List<int>();
+            if(e.EntityType=="Жильё")
+            {
+                // Оформление и сдача также отражаются событием сделки; дубли не отправляем.
+                if(e.NewStatus==StateNames.Housing(HousingStatus.UnderReview)||
+                    e.NewStatus==StateNames.Housing(HousingStatus.Available))ids.Add(e.OwnerId);
+            }
+            else if(e.EntityType=="Сделка")
+            {
+                if(e.NewStatus==StateNames.Deal(DealStatus.Application))
+                {ids.Add(e.OwnerId);if(e.AgentId.HasValue)ids.Add(e.AgentId.Value);}
+                else if(e.NewStatus==StateNames.Deal(DealStatus.Approved))
+                {if(e.TenantId.HasValue)ids.Add(e.TenantId.Value);if(e.AgentId.HasValue)ids.Add(e.AgentId.Value);}
+                else
+                {
+                    ids.Add(e.OwnerId);if(e.TenantId.HasValue)ids.Add(e.TenantId.Value);
+                    if(e.NewStatus==StateNames.Deal(DealStatus.TerminationRequested)&&e.AgentId.HasValue)ids.Add(e.AgentId.Value);
+                }
+            }
+            return ids.Where(id=>id>0).Distinct().ToList();
+        }
     }
     public class Role {public int Id;public string Name;}
     public class Profile {public int Id;public string Name;public Role Role;}
@@ -45,14 +165,31 @@ namespace JiliByliApp
     public class Photo {public string FileName;}
     public class Housing
     {
-        public int Id;public int OwnerId;public string Address;public decimal MonthlyPrice;public string Status="На проверке";
+        public int Id;public int OwnerId;public string Address;public decimal MonthlyPrice;
+        private HousingStatus status=HousingStatus.UnderReview;
+        public HousingStatus Status {get{return status;}}
+        private readonly List<IStatusObserver> observers=new List<IStatusObserver>();
         public List<PropertyDocument> Documents=new List<PropertyDocument>();public List<Photo> Photos=new List<Photo>();
-        public void Publish(){Trace.Call(this);Json.Require(Status=="На проверке","Жильё не ожидает публикации.");Status="Доступно";}
-        public void ChangeAvailability(string status)
+        public void Subscribe(IStatusObserver observer)
+        {Trace.Call(this);Json.Require(observer!=null,"Не указан наблюдатель.");if(!observers.Contains(observer))observers.Add(observer);}
+        public void Unsubscribe(IStatusObserver observer){Trace.Call(this);observers.Remove(observer);}
+        private void NotifyObservers(StatusChangedEvent e)
+        {Trace.Call(this);foreach(var observer in observers.ToArray())observer.OnStatusChanged(e);}
+        private StatusChangedEvent Event(string previous)
+        {return new StatusChangedEvent{EntityType="Жильё",EntityId=Id,PreviousStatus=previous,NewStatus=StateNames.Housing(status),OwnerId=OwnerId};}
+        internal void AnnounceCreated(){Trace.Call(this);NotifyObservers(Event(null));}
+        public void Publish()
+        {
+            Trace.Call(this);Json.Require(status==HousingStatus.UnderReview,"Жильё не ожидает публикации.");
+            string previous=StateNames.Housing(status);status=HousingStatus.Available;NotifyObservers(Event(previous));
+        }
+        public void ChangeAvailability(HousingStatus next)
         {
             Trace.Call(this);
-            bool allowed=(Status=="Доступно"&&status=="Оформляется")||(Status=="Оформляется"&&status=="Сдано")||(Status=="Сдано"&&status=="Доступно");
-            Json.Require(allowed,"Недопустимый переход жилья: "+Status+" → "+status);Status=status;
+            bool allowed=(status==HousingStatus.Available&&next==HousingStatus.InProgress)||
+                (status==HousingStatus.InProgress&&next==HousingStatus.Rented)||(status==HousingStatus.Rented&&next==HousingStatus.Available);
+            Json.Require(allowed,"Недопустимый переход жилья: "+StateNames.Housing(status)+" → "+StateNames.Housing(next));
+            string previous=StateNames.Housing(status);status=next;NotifyObservers(Event(previous));
         }
     }
     public class Contract:Document
@@ -80,22 +217,35 @@ namespace JiliByliApp
     public class Deal
     {
         public int Id;public int HousingId;public int OwnerId;public int TenantId;public int AgentId;
-        public decimal MonthlyRent;public string Status="Заявка";public string TerminationReason;public Contract Contract;public PaymentDocument Payment;
-        public void ApproveApplication(){Trace.Call(this);Json.Require(Status=="Заявка","Одобрить можно только новую заявку.");Status="Одобрена";}
+        public decimal MonthlyRent;public string TerminationReason;public Contract Contract;public PaymentDocument Payment;
+        private DealStatus status=DealStatus.Application;
+        public DealStatus Status {get{return status;}}
+        private readonly List<IStatusObserver> observers=new List<IStatusObserver>();
+        public void Subscribe(IStatusObserver observer)
+        {Trace.Call(this);Json.Require(observer!=null,"Не указан наблюдатель.");if(!observers.Contains(observer))observers.Add(observer);}
+        public void Unsubscribe(IStatusObserver observer){Trace.Call(this);observers.Remove(observer);}
+        private void NotifyObservers(StatusChangedEvent e)
+        {Trace.Call(this);foreach(var observer in observers.ToArray())observer.OnStatusChanged(e);}
+        private StatusChangedEvent Event(string previous)
+        {return new StatusChangedEvent{EntityType="Сделка",EntityId=Id,PreviousStatus=previous,NewStatus=StateNames.Deal(status),OwnerId=OwnerId,TenantId=TenantId,AgentId=AgentId};}
+        internal void AnnounceCreated(){Trace.Call(this);NotifyObservers(Event(null));}
+        private void ChangeStatus(DealStatus next)
+        {string previous=StateNames.Deal(status);status=next;NotifyObservers(Event(previous));}
+        public void ApproveApplication(){Trace.Call(this);Json.Require(Status==DealStatus.Application,"Одобрить можно только новую заявку.");ChangeStatus(DealStatus.Approved);}
         public void CreateContractDraft(DateTime start,DateTime end,decimal deposit)
         {
-            Trace.Call(this);Json.Require(Status=="Одобрена","Нужна одобренная заявка.");Json.Require(end>start&&deposit>=0,"Проверьте даты и залог.");
-            Contract=new Contract{FileName="contract-"+Id+".pdf",StartDate=start,EndDate=end,MonthlyRent=MonthlyRent,Deposit=deposit};Status="Ожидает подтверждений";
+            Trace.Call(this);Json.Require(Status==DealStatus.Approved,"Нужна одобренная заявка.");Json.Require(end>start&&deposit>=0,"Проверьте даты и залог.");
+            Contract=new Contract{FileName="contract-"+Id+".pdf",StartDate=start,EndDate=end,MonthlyRent=MonthlyRent,Deposit=deposit};ChangeStatus(DealStatus.AwaitingConfirmations);
         }
         public void ConfirmTerms(int profileId)
         {
-            Trace.Call(this);Json.Require(Status=="Ожидает подтверждений","Подтверждение сейчас недоступно.");
+            Trace.Call(this);Json.Require(Status==DealStatus.AwaitingConfirmations,"Подтверждение сейчас недоступно.");
             if(profileId==OwnerId)Contract.OwnerConfirmed=true;else if(profileId==TenantId)Contract.TenantConfirmed=true;
             else throw new InvalidOperationException("Подтверждать условия могут только стороны.");
         }
         public void RecordPayment(string paymentId,decimal amount,string status)
         {
-            Trace.Call(this);Json.Require(Status=="Ожидает подтверждений"&&Contract.OwnerConfirmed&&Contract.TenantConfirmed,"Требуются подтверждения обеих сторон.");
+            Trace.Call(this);Json.Require(Status==DealStatus.AwaitingConfirmations&&Contract.OwnerConfirmed&&Contract.TenantConfirmed,"Требуются подтверждения обеих сторон.");
             Json.Require(amount==Contract.MonthlyRent+Contract.Deposit,"Сумма ответа банка не совпадает с условиями договора.");
             if(Payment!=null&&Payment.Status=="Успех")
             {Json.Require(Payment.ExternalPaymentId==paymentId&&Payment.Amount==amount&&status=="Успех","Оплата уже выполнена.");return;}
@@ -103,16 +253,16 @@ namespace JiliByliApp
         }
         public void FinalizeContract()
         {
-            Trace.Call(this);Json.Require(Status=="Ожидает подтверждений","Завершение оформления сейчас недоступно.");
+            Trace.Call(this);Json.Require(Status==DealStatus.AwaitingConfirmations,"Завершение оформления сейчас недоступно.");
             Json.Require(Contract.OwnerConfirmed&&Contract.TenantConfirmed,"Нет подтверждений обеих сторон.");
-            Json.Require(Payment!=null&&Payment.Status=="Успех","Арендатор ещё не оплатил договор.");Status="Действует";
+            Json.Require(Payment!=null&&Payment.Status=="Успех","Арендатор ещё не оплатил договор.");ChangeStatus(DealStatus.Active);
         }
         public void RequestTermination(string reason)
         {
-            Trace.Call(this);Json.Require(Status=="Действует","Расторжение доступно только для действующей сделки.");
-            Json.Require(!String.IsNullOrWhiteSpace(reason),"Укажите причину.");TerminationReason=reason;Status="Расторжение запрошено";
+            Trace.Call(this);Json.Require(Status==DealStatus.Active,"Расторжение доступно только для действующей сделки.");
+            Json.Require(!String.IsNullOrWhiteSpace(reason),"Укажите причину.");TerminationReason=reason;ChangeStatus(DealStatus.TerminationRequested);
         }
-        public void Terminate(){Trace.Call(this);Json.Require(Status=="Расторжение запрошено","Нет запроса на расторжение.");Status="Завершена";}
+        public void Terminate(){Trace.Call(this);Json.Require(Status==DealStatus.TerminationRequested,"Нет запроса на расторжение.");ChangeStatus(DealStatus.Completed);}
     }
     public class UserRepository
     {
@@ -173,23 +323,24 @@ namespace JiliByliApp
     }
     public class HousingRepository
     {
-        private readonly List<Housing> items=new List<Housing>();private readonly UserRepository users;
-        public HousingRepository(UserRepository users)
+        private readonly List<Housing> items=new List<Housing>();private readonly UserRepository users;private readonly IStatusObserver observer;
+        public HousingRepository(UserRepository users,IStatusObserver observer)
         {
-            this.users=users;
-            items.Add(new Housing{Id=1,OwnerId=11,Address="Москва, Лесная, 10",MonthlyPrice=45000,Status="Доступно",
-                Documents=new List<PropertyDocument>{new PropertyDocument{FileName="ownership.pdf",Kind="Право собственности"}},Photos=new List<Photo>{new Photo{FileName="flat-1.jpg"}}});
+            this.users=users;this.observer=observer;
+            var seed=new Housing{Id=1,OwnerId=11,Address="Москва, Лесная, 10",MonthlyPrice=45000,
+                Documents=new List<PropertyDocument>{new PropertyDocument{FileName="ownership.pdf",Kind="Право собственности"}},Photos=new List<Photo>{new Photo{FileName="flat-1.jpg"}}};
+            seed.Publish();seed.Subscribe(observer);items.Add(seed);
         }
         private Housing Find(int id){Trace.Call(this);var h=items.FirstOrDefault(x=>x.Id==id);Json.Require(h!=null,"Объект не найден.");return h;}
         public string GetList(int profileId)
         {
             Trace.Call(this);int role=users.RoleCode(profileId);IEnumerable<Housing> q=items;
-            if(role==1)q=q.Where(x=>x.OwnerId==profileId);if(role==2)q=q.Where(x=>x.Status=="Доступно");return Json.Encode(q);
+            if(role==1)q=q.Where(x=>x.OwnerId==profileId);if(role==2)q=q.Where(x=>x.Status==HousingStatus.Available);return Json.Encode(q);
         }
         public string GetDetails(int profileId,int housingId)
         {
             Trace.Call(this);int role=users.RoleCode(profileId);var h=Find(housingId);
-            Json.Require(role==3||(role==1&&h.OwnerId==profileId)||(role==2&&h.Status=="Доступно"),"Нет доступа к объекту.");return Json.Encode(h);
+            Json.Require(role==3||(role==1&&h.OwnerId==profileId)||(role==2&&h.Status==HousingStatus.Available),"Нет доступа к объекту.");return Json.Encode(h);
         }
         public string Place(string request)
         {
@@ -198,14 +349,16 @@ namespace JiliByliApp
             Json.Require(address.Length>0&&price>0&&document.Length>0,"Укажите адрес, положительную цену и документ.");
             Json.Require(!items.Any(x=>String.Equals(x.Address,address,StringComparison.OrdinalIgnoreCase)),"Жильё с таким адресом уже есть.");
             var h=new Housing{Id=items.Count+1,OwnerId=ownerId,Address=address,MonthlyPrice=price};h.Documents.Add(new PropertyDocument{FileName=document,Kind="Право на размещение"});
-            string photo=a.ContainsKey("photo")?Json.Text(a,"photo"):"";if(!String.IsNullOrWhiteSpace(photo))h.Photos.Add(new Photo{FileName=photo});items.Add(h);return Json.Encode(h);
+            string photo=a.ContainsKey("photo")?Json.Text(a,"photo"):"";if(!String.IsNullOrWhiteSpace(photo))h.Photos.Add(new Photo{FileName=photo});h.Subscribe(observer);items.Add(h);h.AnnounceCreated();return Json.Encode(h);
         }
         public string Review(int agentId,int housingId,HousingCheckHandler checks){Trace.Call(this);users.RequireRole(agentId,3);var h=Find(housingId);checks.Handle(h);h.Publish();return Json.Encode(h);}
-        public void UpdateAvailability(int housingId,string status){Trace.Call(this);Find(housingId).ChangeAvailability(status);}
+        public void UpdateAvailability(int housingId,HousingStatus status){Trace.Call(this);Find(housingId).ChangeAvailability(status);}
+        internal void RequireAvailability(int housingId,HousingStatus expected)
+        {Trace.Call(this);Json.Require(Find(housingId).Status==expected,"Жильё находится в неподходящем состоянии.");}
         // Вспомогательные операции остаются внутри платформы и не являются командами интерфейса.
         internal string GetApplicationData(int housingId)
         {
-            Trace.Call(this);var h=Find(housingId);Json.Require(h.Status=="Доступно","Жильё уже недоступно.");return Json.Encode(new{h.Id,h.OwnerId,h.MonthlyPrice});
+            Trace.Call(this);var h=Find(housingId);Json.Require(h.Status==HousingStatus.Available,"Жильё уже недоступно.");return Json.Encode(new{h.Id,h.OwnerId,h.MonthlyPrice});
         }
         internal string GetDocumentData(int housingId)
         {
@@ -218,8 +371,8 @@ namespace JiliByliApp
     }
     public class DealRepository
     {
-        private readonly List<Deal> deals=new List<Deal>();private readonly HousingRepository housing;private readonly UserRepository users;
-        public DealRepository(HousingRepository housing,UserRepository users){this.housing=housing;this.users=users;}
+        private readonly List<Deal> deals=new List<Deal>();private readonly HousingRepository housing;private readonly UserRepository users;private readonly IStatusObserver observer;
+        public DealRepository(HousingRepository housing,UserRepository users,IStatusObserver observer){this.housing=housing;this.users=users;this.observer=observer;}
         private Deal Find(int profileId,int dealId)
         {
             Trace.Call(this);users.RoleCode(profileId);var d=deals.FirstOrDefault(x=>x.Id==dealId);Json.Require(d!=null,"Сделка не найдена.");
@@ -239,8 +392,8 @@ namespace JiliByliApp
         {
             Trace.Call(this);var a=Json.Read(request);int tenantId=Json.Id(a,"profileId"),housingId=Json.Id(a,"id"),agentId=Json.Id(a,"agent");
             users.RequireRole(tenantId,2);users.RequireRole(agentId,3);var h=Json.Read(housing.GetApplicationData(housingId));decimal rent=Json.Money(a,"rent");
-            Json.Require(rent>0,"Арендная плата должна быть положительной.");Json.Require(!deals.Any(d=>d.TenantId==tenantId&&d.HousingId==housingId&&d.Status!="Завершена"),"Ваша заявка уже существует.");
-            var deal=new Deal{Id=deals.Count+1,HousingId=housingId,OwnerId=Json.Id(h,"OwnerId"),TenantId=tenantId,AgentId=agentId,MonthlyRent=rent};deals.Add(deal);return Json.Encode(deal);
+            Json.Require(rent>0,"Арендная плата должна быть положительной.");Json.Require(!deals.Any(d=>d.TenantId==tenantId&&d.HousingId==housingId&&d.Status!=DealStatus.Completed),"Ваша заявка уже существует.");
+            var deal=new Deal{Id=deals.Count+1,HousingId=housingId,OwnerId=Json.Id(h,"OwnerId"),TenantId=tenantId,AgentId=agentId,MonthlyRent=rent};deal.Subscribe(observer);deals.Add(deal);deal.AnnounceCreated();return Json.Encode(deal);
         }
         public string ApproveApplication(int ownerId,int dealId)
         {
@@ -251,14 +404,14 @@ namespace JiliByliApp
         {
             Trace.Call(this);var a=Json.Read(request);var d=AgentDeal(Json.Id(a,"profileId"),Json.Id(a,"id"));
             var start=Json.Date(a,"start");var end=Json.Date(a,"end");decimal deposit=Json.Money(a,"deposit");
-            Json.Require(d.Status=="Одобрена"&&end>start&&deposit>=0,"Нужна одобренная заявка, корректные даты и залог.");
-            housing.GetApplicationData(d.HousingId);housing.UpdateAvailability(d.HousingId,"Оформляется");d.CreateContractDraft(start,end,deposit);return Json.Encode(d);
+            Json.Require(d.Status==DealStatus.Approved&&end>start&&deposit>=0,"Нужна одобренная заявка, корректные даты и залог.");
+            housing.GetApplicationData(d.HousingId);housing.UpdateAvailability(d.HousingId,HousingStatus.InProgress);d.CreateContractDraft(start,end,deposit);return Json.Encode(d);
         }
         public string ConfirmTerms(int profileId,int dealId){Trace.Call(this);var d=Find(profileId,dealId);d.ConfirmTerms(profileId);return Json.Encode(d);}
         public string GetPaymentData(int tenantId,int dealId)
         {
             Trace.Call(this);users.RequireRole(tenantId,2);var d=Find(tenantId,dealId);
-            Json.Require(d.TenantId==tenantId&&d.Status=="Ожидает подтверждений","Оплатить может арендатор при оформлении договора.");
+            Json.Require(d.TenantId==tenantId&&d.Status==DealStatus.AwaitingConfirmations,"Оплатить может арендатор при оформлении договора.");
             Json.Require(d.Contract.OwnerConfirmed&&d.Contract.TenantConfirmed,"Обе стороны должны подтвердить условия.");
             Json.Require(d.Payment==null||d.Payment.Status!="Успех","Договор уже оплачен.");return Json.Encode(new{DealId=d.Id,Amount=d.Contract.MonthlyRent+d.Contract.Deposit});
         }
@@ -271,9 +424,9 @@ namespace JiliByliApp
         public string FinalizeContract(int agentId,int dealId)
         {
             Trace.Call(this);var d=AgentDeal(agentId,dealId);
-            Json.Require(d.Status=="Ожидает подтверждений"&&d.Contract.OwnerConfirmed&&d.Contract.TenantConfirmed,"Нет подтверждений обеих сторон.");
+            Json.Require(d.Status==DealStatus.AwaitingConfirmations&&d.Contract.OwnerConfirmed&&d.Contract.TenantConfirmed,"Нет подтверждений обеих сторон.");
             Json.Require(d.Payment!=null&&d.Payment.Status=="Успех","Арендатор ещё не оплатил договор.");
-            housing.UpdateAvailability(d.HousingId,"Сдано");d.FinalizeContract();return Json.Encode(d);
+            housing.UpdateAvailability(d.HousingId,HousingStatus.Rented);d.FinalizeContract();return Json.Encode(d);
         }
         public string RequestTermination(string request)
         {
@@ -283,8 +436,8 @@ namespace JiliByliApp
         public string CompleteTermination(int agentId,int dealId)
         {
             Trace.Call(this);var d=AgentDeal(agentId,dealId);
-            Json.Require(d.Status=="Расторжение запрошено","Нет запроса на расторжение.");
-            d.Terminate();housing.UpdateAvailability(d.HousingId,"Доступно");return Json.Encode(d);
+            Json.Require(d.Status==DealStatus.TerminationRequested,"Нет запроса на расторжение.");
+            housing.RequireAvailability(d.HousingId,HousingStatus.Rented);d.Terminate();housing.UpdateAvailability(d.HousingId,HousingStatus.Available);return Json.Encode(d);
         }
         internal string GetDocumentData(int dealId,string kind)
         {
@@ -297,25 +450,54 @@ namespace JiliByliApp
             var a=Json.Read(registration);doc.SedDocumentId=Json.Id(a,"DocumentId");doc.Number=Json.Text(a,"Number");
         }
     }
-    // Учебная имитация: банк автоматически подтверждает оплату.
+    // Два учебных внешних API с разными методами, единицами суммы и ответами.
+    public class SberBankApiDemo
+    {
+        public string CreatePayment(int dealId,long amountInKopecks)
+        {
+            Trace.Call(this);Json.Require(dealId>0&&amountInKopecks>0,"Банк: неверные данные оплаты.");
+            return Json.Encode(new{operation="SBER-"+Guid.NewGuid().ToString("N"),deal=dealId,kopecks=amountInKopecks,code="APPROVED"});
+        }
+    }
+    public class VtbBankApiDemo
+    {
+        public string ExecuteTransfer(string reference,decimal amount)
+        {
+            Trace.Call(this);int id;
+            Json.Require(Int32.TryParse(reference,out id)&&id>0&&amount>0,"Банк: неверные данные перевода.");
+            return Json.Encode(new{transferKey="VTB-"+Guid.NewGuid().ToString("N"),reference=reference,sum=amount,state="DONE"});
+        }
+    }
     public abstract class PaymentAdapter
     {
         public abstract string Pay(string paymentData);
-        protected string PayDemo(string data,int bankType)
-        {
-            Trace.Call(this);var a=Json.Read(data);decimal amount=Json.Money(a,"Amount");
-            Json.Require(amount>0,"Сумма платежа должна быть положительной.");
-            return Json.Encode(new{Success=true,PaymentId=(bankType==1?"SBER-":"VTB-")+Guid.NewGuid().ToString("N"),
-                DealId=Json.Id(a,"DealId"),Amount=amount,BankType=bankType,Status="Успех"});
-        }
+        protected void CheckAmount(decimal amount)
+        {Trace.Call(this);Json.Require(amount>0&&Decimal.Round(amount,2)==amount,"Сумма должна быть положительной с точностью до копеек.");}
     }
     public class SberPaymentAdapter:PaymentAdapter
     {
-        public override string Pay(string paymentData){Trace.Call(this);return PayDemo(paymentData,1);}
+        private readonly SberBankApiDemo api=new SberBankApiDemo();
+        public override string Pay(string paymentData)
+        {
+            Trace.Call(this);var request=Json.Read(paymentData);decimal amount=Json.Money(request,"Amount");CheckAmount(amount);
+            long kopecks=Decimal.ToInt64(amount*100m);
+            var response=Json.Read(api.CreatePayment(Json.Id(request,"DealId"),kopecks));
+            bool success=Json.Text(response,"code")=="APPROVED";
+            return Json.Encode(new{Success=success,PaymentId=Json.Text(response,"operation"),DealId=Json.Id(response,"deal"),
+                Amount=Json.Money(response,"kopecks")/100m,BankType=1,Status=success?"Успех":"Отказ"});
+        }
     }
     public class VTBPaymentAdapter:PaymentAdapter
     {
-        public override string Pay(string paymentData){Trace.Call(this);return PayDemo(paymentData,2);}
+        private readonly VtbBankApiDemo api=new VtbBankApiDemo();
+        public override string Pay(string paymentData)
+        {
+            Trace.Call(this);var request=Json.Read(paymentData);decimal amount=Json.Money(request,"Amount");CheckAmount(amount);
+            var response=Json.Read(api.ExecuteTransfer(Json.Id(request,"DealId").ToString(CultureInfo.InvariantCulture),amount));
+            bool success=Json.Text(response,"state")=="DONE";
+            return Json.Encode(new{Success=success,PaymentId=Json.Text(response,"transferKey"),DealId=Int32.Parse(Json.Text(response,"reference"),CultureInfo.InvariantCulture),
+                Amount=Json.Money(response,"sum"),BankType=2,Status=success?"Успех":"Отказ"});
+        }
     }
     public class PaymentAdapterFactory
     {
@@ -355,7 +537,8 @@ namespace JiliByliApp
         public JiliByli()
         {
             Trace.Call(this,".ctor");checks.SetNext(new HousingDocumentsCheckHandler()).SetNext(new HousingPhotosCheckHandler());
-            housing=new HousingRepository(users);deals=new DealRepository(housing,users);sed=new ElectronicDocumentSystem(users);
+            var observer=new NotificationObserver(new NotificationService());
+            housing=new HousingRepository(users,observer);deals=new DealRepository(housing,users,observer);sed=new ElectronicDocumentSystem(users);
             housing.SaveRegistration(1,sed.Register(housing.GetDocumentData(1)));
         }
         public string GetRoles(){Trace.Call(this);return users.GetRoles();}

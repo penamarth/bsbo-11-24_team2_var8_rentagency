@@ -20,8 +20,8 @@ namespace JiliByliApp
         {
             for(;;){var s=Read(prompt).Replace(',','.');decimal n;
                 if(optional&&s=="")return Decimal.MaxValue.ToString(CultureInfo.InvariantCulture);
-                if(Decimal.TryParse(s,NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out n)&&n>=0)return n.ToString(CultureInfo.InvariantCulture);
-                Console.WriteLine("Введите неотрицательную сумму, например 45000.");}
+                if(Decimal.TryParse(s,NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out n)&&n>=0&&Decimal.Round(n,2)==n)return n.ToString(CultureInfo.InvariantCulture);
+                Console.WriteLine("Введите неотрицательную сумму с точностью до копеек, например 45000,50.");}
         }
         private static void Show(string json)
         {
@@ -81,8 +81,8 @@ namespace JiliByliApp
             Console.WriteLine(" ЖИЛИБЫЛИ | Консольная демонстрация четырёх прецедентов");
             Console.WriteLine("========================================================");
             Console.WriteLine("Данные хранятся в памяти до закрытия программы.");
-            Console.WriteLine("СЭД и банки — имитации. Реальные платежи не выполняются.");
-            Console.WriteLine("Строки > Класс.Метод появляются непосредственно при вызове.");
+            Console.WriteLine("СЭД, банки и уведомления — учебные имитации. Реальные платежи не выполняются.");
+            Console.WriteLine("Паттерны: Адаптер, Цепочка обязанностей, Наблюдатель.\nСтроки > Класс.Метод появляются непосредственно при вызове.\nОтправку уведомлений видно по строкам УВЕДОМЛЕНИЕ.");
             Console.WriteLine("Для примера уже есть доступное жильё ID 1 за 45000.");
             var app=new JiliByli();
             try
